@@ -132,6 +132,10 @@ class RegimeScoreStore(ABC):
         ``None`` when nothing here outlives the eviction."""
         return None
 
+    def accumulate_pending(self, inputs: ChunkScoreInputs) -> None:
+        """Apply query contributions without running a keep decision."""
+        del inputs
+
     @abstractmethod
     def compact_cluster(
         self,
@@ -251,7 +255,7 @@ class _SlotScoreStore(RegimeScoreStore):
         # A source that keeps history needs its own row, or concurrent
         # requests overwrite each other. Both sides come from one rule.
         if (source.slots_persist_across_steps
-                and workspace.spec.slot_rows <= 1):
+            and workspace.spec.slot_rows < workspace.spec.max_num_reqs):
             raise RuntimeError(
                 f"slot score source '{source.name}' keeps a slot's score "
                 f"between steps, but the workspace reserved "
@@ -324,6 +328,19 @@ class _SlotScoreStore(RegimeScoreStore):
             eval_len, device=out.device, dtype=torch.long
         ).view(1, 1, eval_len)
         return out.masked_fill_(positions >= member_real_len, self.neg_inf)
+
+    def accumulate_pending(self, inputs: ChunkScoreInputs) -> None:
+        target = SlotFillTarget(
+            buffer=self.buffer,
+            flat=self._flat,
+            member_to_cluster=self._member_to_cluster,
+            cluster_members_cpu=self._cluster_members_cpu,
+            num_layers=self._num_layers,
+            num_kv_heads=self._num_kv_heads,
+            num_groups=self._num_groups,
+            neg_inf=self.neg_inf,
+        )
+        self.source.accumulate_pending(target, inputs)
 
     @property
     def follows_positions(self) -> bool:

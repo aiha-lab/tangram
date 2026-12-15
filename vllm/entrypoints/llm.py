@@ -235,6 +235,7 @@ class LLM:
         compression_n_sink_tokens: int = 4,
         compression_floor_min: int = 512,
         compression_chunk_size: int = 2048,
+        compression_h2o_eviction_interval: int = 32,
         compression_gate_path: str = "fastkvzip",
         compression_budget_scope: str = "layer",
         compression_scorer: str = "snapkv",
@@ -364,6 +365,8 @@ class LLM:
             compression_n_sink_tokens=compression_n_sink_tokens,
             compression_floor_min=compression_floor_min,
             compression_chunk_size=compression_chunk_size,
+            compression_h2o_eviction_interval=(
+                compression_h2o_eviction_interval),
             compression_gate_path=compression_gate_path,
             compression_budget_scope=compression_budget_scope,
             compression_scorer=compression_scorer,

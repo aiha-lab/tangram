@@ -113,6 +113,77 @@ def test_unknown_scorer_is_rejected():
         CacheConfig(compression_ratio=0.3, compression_scorer="nonesuch")
 
 
+def test_h2o_requires_a_fixed_budget_and_positive_decode_interval():
+    with pytest.raises(ValueError, match="requires compression_budget_tokens"):
+        CacheConfig(compression_ratio=0.3, compression_scorer="h2o")
+    with pytest.raises(ValueError, match="compression_h2o_eviction_interval"):
+        CacheConfig(
+            compression_budget_tokens=4096,
+            compression_scorer="h2o",
+            compression_h2o_eviction_interval=0,
+        )
+
+
+def test_h2o_accepts_only_the_supported_ragged_grouping():
+    valid = CacheConfig(
+        compression_budget_tokens=2048,
+        compression_evict_current_chunk=True,
+        compression_budget_scope="uniform",
+        compression_scorer="h2o",
+        page_group_size=4,
+    )
+    assert valid.page_group_size == 4
+    explicit_identity = CacheConfig(
+        compression_budget_tokens=2048,
+        compression_evict_current_chunk=True,
+        compression_budget_scope="uniform",
+        compression_scorer="h2o",
+        head_group_cluster_map="identity",
+        page_group_size=4,
+    )
+    assert explicit_identity.head_group_cluster_map == "identity"
+
+    with pytest.raises(ValueError, match="page_group_size=4"):
+        CacheConfig(
+            compression_budget_tokens=4096,
+            compression_budget_scope="uniform",
+            compression_scorer="h2o",
+            page_group_size=2,
+        )
+    with pytest.raises(ValueError, match="scope='uniform'"):
+        CacheConfig(
+            compression_budget_tokens=4096,
+            compression_budget_scope="layer",
+            compression_scorer="h2o",
+            page_group_size=4,
+        )
+    with pytest.raises(ValueError, match="head_group_cluster_map must be unset"):
+        CacheConfig(
+            compression_budget_tokens=4096,
+            compression_budget_scope="uniform",
+            compression_scorer="h2o",
+            head_group_cluster_map="custom.npz",
+            page_group_size=4,
+        )
+
+    from types import SimpleNamespace
+
+    for parallel_size in (
+        {"tensor_parallel_size": 2},
+        {"pipeline_parallel_size": 2},
+        {"data_parallel_size": 2},
+    ):
+        parallel_config = SimpleNamespace(
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+        )
+        for name, value in parallel_size.items():
+            setattr(parallel_config, name, value)
+        with pytest.raises(ValueError, match="single-GPU execution"):
+            valid.verify_with_parallel_config(parallel_config)
+
+
 def test_unknown_budget_scope_is_rejected():
     with pytest.raises(ValueError, match="compression_budget_scope must be one of"):
         CacheConfig(compression_ratio=0.3, compression_budget_scope="nonesuch")

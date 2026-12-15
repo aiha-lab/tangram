@@ -14,7 +14,7 @@ The choice is a property of the SCORER, not a tuning knob -- see
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from typing import Sequence
 
 import numpy as np
@@ -28,6 +28,7 @@ from vllm.v1.attention.compression.qk_scorer_base import (
     RESCORE_KEYS,
     RESCORE_VALUES,
     CachedPositions,
+    QueryChunk,
 )
 
 logger = init_logger(__name__)
@@ -133,6 +134,16 @@ class ChunkScoreInputs:
     chunk_len: int
     #: Read access to the cached keys; required by sources that rescore.
     cache_view: KVCacheView | None
+    #: Query pieces since the previous H2O accumulation boundary.
+    pending_queries: dict[int, list[QueryChunk]] = dataclass_field(
+        default_factory=dict)
+    #: Optional [num_layers, num_groups] endpoint through which the current
+    #: H2O request has accumulated query contributions. Mutated by H2O only.
+    h2o_query_coverage: np.ndarray | None = None
+    #: Whether this input advances decode rather than prefill. Decode always
+    #: requires complete query coverage; prefill requires it only for an
+    #: observation window of zero.
+    is_decode: bool = False
 
 
 @dataclass(frozen=True)
@@ -186,6 +197,12 @@ class SlotScoreSource(ABC):
         leave meaning beyond it: the writeback blanks that tail and the keep
         decision masks it.
         """
+
+    def accumulate_pending(
+        self, target: SlotFillTarget, inputs: ChunkScoreInputs,
+    ) -> None:
+        """Apply captured query contributions without making a keep decision."""
+        del target, inputs
 
 
 class PersistedChunkScores(SlotScoreSource):
@@ -289,6 +306,178 @@ class RecomputedCacheScores(SlotScoreSource):
                     flat[rows, num_positions:] = neg_inf
 
 
+class H2OAccumulatedScores(SlotScoreSource):
+    """Cumulative per-slot attention mass, compacted with its associated KV."""
+
+    name = "h2o"
+    needs_chunk_scores = False
+    slots_persist_across_steps = True
+    follows_positions = True
+
+    def __init__(self, scorer: nn.Module) -> None:
+        self.scorer = scorer
+
+    def describe(self) -> str:
+        window = getattr(self.scorer, "observation_window", 0)
+        prompt = (
+            "all prefill queries"
+            if window == 0 else
+            f"the trailing {window} prefill queries per compression interval"
+        )
+        return (
+            "accumulating normalized attention contributions in FP32 for each "
+            f"retained KV slot; prompt contributions use {prompt}")
+
+    def fill(self, target: SlotFillTarget, inputs: ChunkScoreInputs) -> None:
+        self.accumulate_pending(target, inputs)
+
+    @staticmethod
+    def _coalesce_query_chunks(
+        chunks: list[QueryChunk],
+        layer_idx: int,
+        group_idx: int,
+    ) -> list[QueryChunk]:
+        """Merge contiguous decode queries into one causal scoring batch."""
+        if len(chunks) < 2 or not all(chunk.is_decode for chunk in chunks):
+            return chunks
+        query_len = 0
+        first_prefix = None
+        for chunk in chunks:
+            prefix = int(chunk.prefix_lens[layer_idx, group_idx])
+            if first_prefix is None:
+                first_prefix = prefix
+            elif prefix != first_prefix + query_len:
+                return chunks
+            query_len += int(chunk.query.shape[0])
+        return [QueryChunk(
+            query=torch.cat([chunk.query for chunk in chunks], dim=0),
+            prefix_lens=chunks[0].prefix_lens.clone(),
+            is_decode=True,
+        )]
+
+    @staticmethod
+    def _validate_query_coverage(
+        target: SlotFillTarget,
+        inputs: ChunkScoreInputs,
+    ) -> np.ndarray:
+        coverage = inputs.h2o_query_coverage
+        if coverage is None:
+            raise RuntimeError("H2O query coverage was not initialized")
+        expected_shape = (target.num_layers, target.num_groups)
+        if coverage.shape != expected_shape:
+            raise RuntimeError(
+                "H2O query coverage shape "
+                f"{coverage.shape} != expected {expected_shape}")
+        live_lens = inputs.prev_lens_cpu + inputs.chunk_len
+        next_coverage = coverage.copy()
+        for static_idx in range(target.num_layers):
+            pending = inputs.pending_queries.get(static_idx, ())
+            for group_idx in range(target.num_groups):
+                covered = int(coverage[static_idx, group_idx])
+                live_end = int(live_lens[static_idx, group_idx])
+                cursor = covered
+                if covered > live_end:
+                    raise RuntimeError(
+                        f"H2O query coverage for layer {static_idx}, group "
+                        f"{group_idx} ends at {covered}, beyond live cache "
+                        f"length {live_end}")
+                for chunk_index, chunk in enumerate(pending):
+                    query_len = int(chunk.query.shape[0])
+                    if query_len == 0:
+                        continue
+                    if chunk.is_decode != inputs.is_decode:
+                        raise RuntimeError(
+                            f"H2O query phase mismatch for layer {static_idx}, "
+                            f"chunk {chunk_index}: captured "
+                            f"{'decode' if chunk.is_decode else 'prefill'} "
+                            f"during {'decode' if inputs.is_decode else 'prefill'}")
+                    start = int(chunk.prefix_lens[static_idx, group_idx])
+                    if start != cursor:
+                        raise RuntimeError(
+                            f"H2O query coverage for layer {static_idx}, group "
+                            f"{group_idx} starts at {start}, expected {cursor}; "
+                            "a query range is missing or captured twice")
+                    cursor += query_len
+                    if cursor > live_end:
+                        raise RuntimeError(
+                            f"H2O query coverage for layer {static_idx}, group "
+                            f"{group_idx} extends to {cursor}, beyond live cache "
+                            f"length {live_end}")
+                if cursor != live_end:
+                    raise RuntimeError(
+                        f"H2O query coverage for layer {static_idx}, group "
+                        f"{group_idx} reached {cursor}, expected {live_end}; "
+                        "captured queries do not cover every written cache slot")
+                next_coverage[static_idx, group_idx] = cursor
+        return next_coverage
+
+    def accumulate_pending(
+        self, target: SlotFillTarget, inputs: ChunkScoreInputs,
+    ) -> None:
+        full_coverage_required = (
+            inputs.h2o_query_coverage is not None
+            and (inputs.is_decode or self.scorer.observation_window == 0)
+        )
+        next_coverage = None
+        if full_coverage_required:
+            next_coverage = self._validate_query_coverage(target, inputs)
+        if not inputs.pending_queries:
+            if next_coverage is not None:
+                inputs.h2o_query_coverage[...] = next_coverage
+            return
+        view = inputs.cache_view
+        if view is None:
+            raise RuntimeError(
+                "H2OAccumulatedScores needs a KVCacheView after the attention "
+                "forward has written the live KV.")
+        live_lens = inputs.prev_lens_cpu + inputs.chunk_len
+        for static_idx in range(target.num_layers):
+            for group_idx in range(target.num_groups):
+                cluster_id = static_idx * target.num_groups + group_idx
+                rows = cluster_member_rows(
+                    target.cluster_members_cpu, cluster_id,
+                    caller="H2O accumulation")
+                if rows is None:
+                    continue
+                prev_len = int(inputs.prev_lens_cpu[static_idx, group_idx])
+                num_positions = int(live_lens[static_idx, group_idx])
+                if num_positions > target.flat.shape[-1]:
+                    raise RuntimeError(
+                        f"H2O live length {num_positions} exceeds slot "
+                        f"capacity {target.flat.shape[-1]}.")
+                pending = inputs.pending_queries.get(static_idx, ())
+                if num_positions > prev_len:
+                    first_new = min(
+                        (int(chunk.prefix_lens[static_idx, group_idx])
+                         for chunk in pending),
+                        default=prev_len,
+                    )
+                    target.flat[rows, first_new:num_positions] = 0.0
+                cached = view.materialize(
+                    static_idx, group_idx, num_positions, (RESCORE_KEYS,))
+                keys = cached.require(RESCORE_KEYS)
+                page_group_size = target.num_kv_heads // target.num_groups
+                query_head_start = group_idx * page_group_size
+                chunks = self._coalesce_query_chunks(
+                    list(pending), static_idx, group_idx)
+                for query_chunk in chunks:
+                    prefix = query_chunk.prefix_lens[static_idx, group_idx]
+                    contributions = self.scorer.score_cached_queries(
+                        query_chunk.query,
+                        keys,
+                        prefix_len=int(prefix),
+                        kv_head_start=query_head_start,
+                        is_decode=query_chunk.is_decode,
+                    )
+                    target.flat[rows, :num_positions] = (
+                        target.flat[rows, :num_positions] + contributions)
+                if num_positions < target.flat.shape[-1]:
+                    target.flat[rows, num_positions:] = target.neg_inf
+        if next_coverage is not None:
+            inputs.h2o_query_coverage[...] = next_coverage
+        inputs.pending_queries.clear()
+
+
 #: Valid source names, for logging and tests.
 SLOT_SCORE_SOURCES: tuple[str, ...] = (
     PersistedChunkScores.name, RecomputedCacheScores.name)
@@ -329,6 +518,12 @@ def make_slot_score_source(
         raise ValueError(
             f"slot score source must be one of {SLOT_SCORE_SOURCE_CHOICES}, "
             f"got {source!r}.")
+    if scorer is not None and getattr(scorer, "accumulates_slot_scores", False):
+        if source == RecomputedCacheScores.name:
+            raise ValueError(
+                "slot score source 'recompute' is incompatible with an "
+                "accumulating scorer; H2O requires persistent slot scores.")
+        return H2OAccumulatedScores(scorer)
     supports_recompute = _supports_recompute(scorer)
     if _source_class(supports_recompute, source) is RecomputedCacheScores:
         if not supports_recompute:
@@ -382,6 +577,11 @@ def slot_scores_persist_across_steps(scorer: str, source: str) -> bool:
     the registry, so both answer True.
     """
     # Not at module scope: config validation imports this module too.
-    from vllm.v1.attention.compression.scorer import RESCORING_QK_SCORERS
+    from vllm.v1.attention.compression.scorer import (
+        PERSISTENT_SLOT_QK_SCORERS,
+        RESCORING_QK_SCORERS,
+    )
+    if scorer in PERSISTENT_SLOT_QK_SCORERS:
+        return True
     cls = _source_class(scorer in RESCORING_QK_SCORERS, source)
     return cls.slots_persist_across_steps

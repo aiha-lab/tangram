@@ -194,9 +194,9 @@ class CacheConfig:
     As with ``compression_ratio``, ``compression_budget_scope`` decides the
     SCOPE the budget is shared over: ``"uniform"`` gives every (layer, head
     group) exactly this length, while ``"layer"`` / ``"global"`` pool it so
-    strong groups keep more than weak ones at the same total. The budget applies to
-    prompt processing; during decode the cache grows past it again (eviction
-    runs once, over the prefill).
+    strong groups keep more than weak ones at the same total. The budget applies
+    during prompt processing; H2O also enforces it during decode at
+    ``compression_h2o_eviction_interval`` boundaries.
 
     Must exceed ``compression_n_sink_tokens`` plus the protected tail, so there
     is something left to keep."""
@@ -218,8 +218,9 @@ class CacheConfig:
     ``"auto"`` (default, the only setting meant for serving) derives it from the
     scorer, which is the thing that decides it: a scorer whose score is relative
     to the cache (KeyDiff) rescores every live position from the cached keys
-    (``"recompute"``), and any other scorer keeps the score each position's own
-    chunk produced (``"persist"``). See ``slot_scores.py``.
+    (``"recompute"``); H2O keeps its cumulative attention statistics in the
+    persistent slot buffer; chunk-local scorers keep each position's own chunk
+    score (``"persist"``). See ``slot_scores.py``.
 
     Naming a source forces it, which exists for ablations: switching a KeyDiff
     run from a ratio to a budget changes the retention target AND the score
@@ -239,6 +240,8 @@ class CacheConfig:
     compression_chunk_size: int = 2048
     """Chunk size for compression-aware chunked prefill (independent from
     ``long_prefill_token_threshold``)."""
+    compression_h2o_eviction_interval: int = 32
+    """Generated tokens between H2O decode-time eviction decisions."""
     compression_gate_path: str = "fastkvzip"
     """Gate checkpoint (used only when ``compression_scorer == "fastkvzip"``).
     The default ``"fastkvzip"`` sentinel triggers a HuggingFace Hub download
@@ -266,11 +269,12 @@ class CacheConfig:
     compression_scorer: str = "snapkv"
     """Axis 2 — score producer, defaulting to ``"snapkv"``. The gate-free
     scorers need no checkpoint: SnapKV scores from observation-window attention
-    over the chunk's post-RoPE query/key, KeyDiff from key similarity to the
-    chunk's mean key direction, StreamingLLM from token recency (global
-    position) alone — a recency baseline, and TOVA from the last query's
-    attention averaged across heads (head-uniform). ``"fastkvzip"`` instead uses
-    the trained gate over hidden_states (needs a checkpoint)."""
+    over the chunk's post-RoPE query/key; H2O accumulates normalized attention
+    contributions in persistent per-slot scores and also evicts during decode;
+    KeyDiff scores key similarity to the chunk's mean key direction;
+    StreamingLLM uses token recency, and TOVA uses last-query attention.
+    ``"fastkvzip"`` instead uses the trained gate over hidden_states (needs a
+    checkpoint)."""
     compression_scorer_options: dict[str, str] = field(default_factory=dict)
     """Axis 2 — settings that only the selected ``compression_scorer``
     understands, as ``{key: value}`` (CLI: ``--compression-scorer-options
@@ -365,6 +369,7 @@ class CacheConfig:
             "compression_slot_score_source",
             "compression_floor_min",
             "compression_chunk_size",
+            "compression_h2o_eviction_interval",
             "compression_window_size",
             "compression_n_sink_tokens",
             "compression_gate_path",
@@ -504,6 +509,16 @@ class CacheConfig:
             raise ValueError("Too large swap space. " + msg)
         elif cpu_memory_usage > 0.4 * total_cpu_memory:
             logger.warning("Possibly too large swap space. %s", msg)
+
+        if self.compression_scorer == "h2o" and (
+            parallel_config.tensor_parallel_size != 1
+            or parallel_config.pipeline_parallel_size != 1
+            or parallel_config.data_parallel_size != 1
+        ):
+            raise ValueError(
+                "H2O currently supports single-GPU execution only "
+                "(tensor, pipeline, and data parallel sizes must all be 1)."
+            )
 
         # The threshold scopes decide budgets at the cluster granularity and
         # would need a cross-rank gather of sharded member scores under TP>1

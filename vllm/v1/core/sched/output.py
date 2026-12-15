@@ -195,8 +195,8 @@ class CachedRequestData:
 class CompressionRequestMetadata:
     """Per-request compression directives attached to ``SchedulerOutput``.
 
-    Populated only for prefill chunks of compression-enabled requests;
-    empty otherwise. Consumed by
+    Populated for prefill chunks of compression-enabled requests and for every
+    H2O decode step; empty otherwise. Consumed by
     ``CompressionModelRunnerMixin._compression_step``.
     """
     req_id: str
@@ -235,6 +235,9 @@ class CompressionRequestMetadata:
     # Budget regime only: whether the fresh chunk is an eviction candidate
     # (``CacheConfig.compression_evict_current_chunk``).
     evict_current_chunk: bool = False
+    # H2O decode steps capture queries every token; only interval boundaries
+    # run the keep decision and physical KV compaction.
+    is_decode: bool = False
 
 
 @bc_linter_include
