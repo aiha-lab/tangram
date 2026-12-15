@@ -25,6 +25,7 @@ from vllm.v1.attention.compression.streamingllm import StreamingLLMScorer
 from vllm.v1.attention.compression.expected_attention import (
     ExpectedAttentionScorer,
 )
+from vllm.v1.attention.compression.h2o import H2OScorer
 from vllm.v1.attention.compression.scorer_options import (
     ScorerOption,
     describe_scorer_options,
@@ -46,6 +47,7 @@ _QK_SCORERS: dict[str, type[QKScorer]] = {
         StreamingLLMScorer,
         TOVAScorer,
         ExpectedAttentionScorer,
+        H2OScorer,
     )
 }
 
@@ -61,6 +63,10 @@ QK_SCORERS: tuple[str, ...] = tuple(_QK_SCORERS)
 #: hidden_states, which the cache does not hold.
 RESCORING_QK_SCORERS: tuple[str, ...] = tuple(
     name for name, cls in _QK_SCORERS.items() if cls.rescores_cache)
+
+PERSISTENT_SLOT_QK_SCORERS: tuple[str, ...] = tuple(
+    name for name, cls in _QK_SCORERS.items()
+    if cls.accumulates_slot_scores)
 
 
 def _scorer_class(name: str) -> type[QKScorer]:

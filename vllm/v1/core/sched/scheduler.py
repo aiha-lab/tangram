@@ -826,7 +826,8 @@ class Scheduler(SchedulerInterface):
         compression_metadata: dict[str, "CompressionRequestMetadata"],
     ) -> None:
         """Add a ``CompressionRequestMetadata`` entry when compression is
-        enabled and this step advances prefill.
+        enabled and this step advances prefill, or H2O is collecting a decode
+        query / closing an eviction interval.
 
         Once-only policy: compression fires only over the first prefill
         cycle; ``compression_done`` (set sticky in ``update_from_output``)
@@ -847,6 +848,37 @@ class Scheduler(SchedulerInterface):
         correctly there.
         """
         if not self.cache_config.compression_enabled:
+            return
+        if (self.cache_config.compression_scorer == "h2o"
+                and request.num_computed_tokens >= request.num_prompt_tokens):
+            interval = int(
+                self.cache_config.compression_h2o_eviction_interval)
+            decode_before = (
+                request.num_computed_tokens - request.num_prompt_tokens)
+            decode_after = decode_before + num_new_tokens
+            previous_boundary = (decode_before // interval) * interval
+            run_compression = decode_after // interval > decode_before // interval
+            compression_metadata[request.request_id] = (
+                CompressionRequestMetadata(
+                    req_id=request.request_id,
+                    compression_keep_ratio=float(
+                        self.cache_config.compression_keep_ratio),
+                    window_size=int(
+                        self.cache_config.compression_window_size or 0),
+                    n_sink_tokens=int(
+                        self.cache_config.compression_n_sink_tokens or 0),
+                    floor_min=int(self.cache_config.compression_floor_min or 0),
+                    chunk_in_sequence_idx=1,
+                    is_last_chunk=False,
+                    run_compression=bool(run_compression),
+                    compression_chunk_len=int(
+                        decode_after - previous_boundary),
+                    total_prompt_tokens=int(request.num_prompt_tokens),
+                    budget_tokens=self.cache_config.compression_budget_tokens,
+                    evict_current_chunk=bool(
+                        self.cache_config.compression_evict_current_chunk),
+                    is_decode=True,
+                ))
             return
         if request.compression_done:
             return

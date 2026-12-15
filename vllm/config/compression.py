@@ -237,6 +237,28 @@ def validate_extended_fields(cfg: "CacheConfig") -> None:
                 f"compression_scorer must be one of {valid_scorers}, "
                 f"got {cfg.compression_scorer!r}."
             )
+        if cfg.compression_scorer == "h2o":
+            if cfg.compression_budget_tokens is None:
+                raise ValueError(
+                    "compression_scorer='h2o' requires "
+                    "compression_budget_tokens.")
+            if cfg.compression_h2o_eviction_interval <= 0:
+                raise ValueError(
+                    "compression_h2o_eviction_interval must be > 0, got "
+                    f"{cfg.compression_h2o_eviction_interval}.")
+            if cfg.page_group_size != 4:
+                raise ValueError(
+                    "H2O currently supports page_group_size=4 only, got "
+                    f"{cfg.page_group_size!r}.")
+            if cfg.compression_budget_scope != "uniform":
+                raise ValueError(
+                    "H2O currently supports "
+                    "compression_budget_scope='uniform' only, got "
+                    f"{cfg.compression_budget_scope!r}.")
+            if cfg.head_group_cluster_map not in (None, "identity"):
+                raise ValueError(
+                    "H2O currently supports identity/adjacent-head grouping "
+                    "only; head_group_cluster_map must be unset.")
         # Axis-2 scorer settings. Resolved (not just parsed) here so an
         # unknown key or an out-of-range value fails at startup with the
         # scorer's accepted keys in the message, rather than deep inside

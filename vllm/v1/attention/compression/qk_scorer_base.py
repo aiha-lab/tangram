@@ -69,6 +69,10 @@ class QKScorer(nn.Module, ABC):
     #: ``RESCORE_INPUTS``. The runner builds exactly these, so a key-only method
     #: pays for one read and one needing values changes no contract.
     rescore_inputs: tuple[str, ...] = ()
+    #: The scorer consumes queries later, once the post-forward cache is live.
+    captures_queries: bool = False
+    #: The slot source accumulates this scorer's per-query contributions.
+    accumulates_slot_scores: bool = False
 
     def score_cached(self, cached: "CachedPositions") -> torch.Tensor:
         """Score every live position of ONE head group from the cache.
@@ -90,6 +94,15 @@ class QKScorer(nn.Module, ABC):
 RESCORE_KEYS = "keys"
 RESCORE_VALUES = "values"
 RESCORE_INPUTS: tuple[str, ...] = (RESCORE_KEYS, RESCORE_VALUES)
+
+
+@dataclass(frozen=True)
+class QueryChunk:
+    """Captured post-RoPE queries and their starting cache-slot positions."""
+
+    query: torch.Tensor
+    prefix_lens: torch.Tensor
+    is_decode: bool
 
 
 @dataclass(frozen=True)

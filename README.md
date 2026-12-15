@@ -85,7 +85,7 @@ from vllm import LLM, SamplingParams
 llm = LLM(
     model="Qwen/Qwen3-4B-Instruct-2507",
     compression_ratio=0.5,                  # evict 50% of the KV cache (0.0 = no compression)
-    compression_scorer="snapkv",            # snapkv | keydiff | tova | expected_attention | streamingllm | fastkvzip
+    compression_scorer="snapkv",            # snapkv | keydiff | tova | h2o | expected_attention | streamingllm | fastkvzip
     compression_budget_scope="global",      # uniform | layer | global
 )
 
@@ -98,7 +98,7 @@ print(out[0].outputs[0].text)
 | Config | Description |
 | ------ | ----------- |
 | `compression_ratio` | Fraction of the KV cache to **evict**, in `[0, 1)`; unset or `0.0` = FullKV (no compression). Mutually exclusive with `compression_budget_tokens`. |
-| `compression_scorer` | Importance scorer: `snapkv` \| `keydiff` \| `tova` \| `expected_attention` \| `streamingllm` \| `fastkvzip`. |
+| `compression_scorer` | Importance scorer: `snapkv` \| `keydiff` \| `tova` \| `h2o` \| `expected_attention` \| `streamingllm` \| `fastkvzip`. |
 | `compression_budget_scope` | Scope the retention budget is balanced over — see below. |
 | `page_group_size` | Heads per page (H<sub>p</sub>): attention heads managed together in one KV-cache page; they share one paged budget. |
 
@@ -108,12 +108,32 @@ print(out[0].outputs[0].text)
 - `layer` (default) — non-uniform; each layer gets an equal KV budget, distributed non-uniformly across the heads within that layer.
 - `uniform` — every attention head keeps the same number of tokens; only *which* tokens are kept differs per head.
 
+### H2O
+
+H2O accumulates attention mass over retained KV entries and evicts the lowest-scoring entries at a fixed token budget. For example:
+
+```python
+llm = LLM(
+    model="Qwen/Qwen3-4B-Instruct-2507",
+    compression_scorer="h2o",
+    compression_budget_tokens=2048,
+    compression_budget_scope="uniform",
+    compression_evict_current_chunk=True,
+    compression_h2o_eviction_interval=32,
+    head_group_cluster_map="identity",
+    page_group_size=4,
+)
+```
+
+H2O currently supports `page_group_size=4`, uniform per-group budgets, identity/adjacent-head grouping, and single-GPU execution. Ragged paging uses piecewise rather than full CUDA graphs.
+
 ## Supported Compression
 
 - StreamingLLM ([source](vllm/v1/attention/compression/streamingllm.py), [paper](https://arxiv.org/abs/2309.17453))
 - SnapKV ([source](vllm/v1/attention/compression/snapkv.py), [paper](https://arxiv.org/abs/2404.14469))
 - KeyDiff ([source](vllm/v1/attention/compression/keydiff.py), [paper](https://arxiv.org/abs/2504.15364))
 - TOVA ([source](vllm/v1/attention/compression/tova.py), [paper](https://arxiv.org/abs/2401.06104))
+- H2O ([source](vllm/v1/attention/compression/h2o.py), [paper](https://arxiv.org/abs/2306.14048))
 - ExpectedAttention ([source](vllm/v1/attention/compression/expected_attention.py), [paper](https://arxiv.org/abs/2510.00636))
 - FastKVzip ([source](vllm/v1/attention/compression/gate.py), [paper](https://arxiv.org/abs/2601.17668))
 

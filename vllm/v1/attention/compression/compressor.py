@@ -9,7 +9,7 @@ updates live in the FlashAttention backend.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Mapping, Protocol
 
 import numpy as np
@@ -50,6 +50,7 @@ from vllm.v1.attention.compression.keep_lengths import (
     KeepDecision,
     kept_lengths_from_demand,
 )
+from vllm.v1.attention.compression.qk_scorer_base import QueryChunk
 
 logger = init_logger(__name__)
 
@@ -98,6 +99,10 @@ class _RequestCompressState:
     #: [L, G] int32 post-evict kept_lengths, MAX-reduced across ranks under TP
     #: for block-pool consistency.
     cached_kept_lengths_cpu: np.ndarray | None = None
+    pending_queries: dict[int, list[QueryChunk]] = field(default_factory=dict)
+    #: [L, G] last physical cache-slot endpoint whose H2O query coverage was
+    #: accumulated. Set only for H2O; None preserves every other scorer path.
+    h2o_query_coverage_cpu: np.ndarray | None = None
 
 
 class KVCompressor:
@@ -182,6 +187,8 @@ class KVCompressor:
         # req_id -> global position of its chunk's first scored token, read by
         # the position-dependent scorers. Set and cleared with the offsets.
         self.pending_req_pos_offsets: dict[str, int] | None = None
+        self.pending_req_cache_lens: dict[str, torch.Tensor] | None = None
+        self.pending_req_is_decode: dict[str, bool] | None = None
 
     def load_gate_checkpoint(
         self,
@@ -308,8 +315,18 @@ class KVCompressor:
             self.workspace, row, self.member_to_cluster, self.cluster_members,
             self.slot_score_source)
         store.reset()
-        self.req_state[req_id] = _RequestCompressState(row=row,
-                                                       score_store=store)
+        query_coverage = None
+        if self.scorers and all(
+            getattr(scorer, "accumulates_slot_scores", False)
+            for scorer in self.scorers
+        ):
+            query_coverage = np.zeros(
+                (self.num_layers, self.num_head_groups_per_layer),
+                dtype=np.int64)
+        self.req_state[req_id] = _RequestCompressState(
+            row=row,
+            score_store=store,
+            h2o_query_coverage_cpu=query_coverage)
 
     def end_request(self, req_id: str) -> None:
         # Idempotent for shutdown paths; releasing is what stops a row leak.
@@ -369,6 +386,84 @@ class KVCompressor:
             state.row, layer_idx, :, cursor:end].copy_(score)
         workspace.pending_len[state.row, layer_idx] = end
 
+    def receive_query(
+        self,
+        req_id: str,
+        layer_idx: int,
+        query: torch.Tensor,
+        prefix_lens: torch.Tensor,
+        is_decode: bool,
+    ) -> None:
+        """Retain the queries needed to score the post-forward live cache."""
+        state = self.req_state.get(req_id)
+        if state is None:
+            raise RuntimeError(
+                f"KVCompressor.receive_query: '{req_id}' not begin_request'd.")
+        scorer = self.scorers[layer_idx]
+        if not getattr(scorer, "captures_queries", False):
+            raise RuntimeError(
+                f"KVCompressor.receive_query: scorer '{scorer.name}' does not "
+                "capture queries.")
+        prefix = prefix_lens.to(device="cpu", dtype=torch.long).clone()
+        query = query.detach()
+        max_queries = int(getattr(scorer, "observation_window", query.shape[0]))
+        if (
+            not is_decode
+            and max_queries > 0
+            and query.shape[0] > max_queries
+        ):
+            skipped = query.shape[0] - max_queries
+            query = query[-max_queries:]
+            prefix += skipped
+        query = query.clone()
+        pending = state.pending_queries.setdefault(layer_idx, [])
+        pending.append(QueryChunk(query, prefix, is_decode))
+        if not is_decode and max_queries > 0:
+            total = sum(piece.query.shape[0] for piece in pending)
+            while total > max_queries:
+                excess = total - max_queries
+                first = pending[0]
+                if first.query.shape[0] <= excess:
+                    total -= first.query.shape[0]
+                    pending.pop(0)
+                else:
+                    pending[0] = QueryChunk(
+                        first.query[excess:],
+                        first.prefix_lens + excess,
+                        first.is_decode)
+                    total -= excess
+
+    def accumulate_pending_queries(
+        self,
+        req_id: str,
+        prev_lens_cpu: np.ndarray,
+        chunk_len: int,
+        cache_view: KVCacheView,
+        *,
+        is_decode: bool = False,
+    ) -> None:
+        """Accumulate captured H2O queries after the live KV is written."""
+        state = self.req_state.get(req_id)
+        if state is None:
+            raise RuntimeError(
+                f"KVCompressor.accumulate_pending_queries: '{req_id}' not "
+                "begin_request'd.")
+        if (not state.pending_queries
+                and state.h2o_query_coverage_cpu is None):
+            return
+        prev_lens = np.asarray(prev_lens_cpu, dtype=np.int64)
+        inputs = ChunkScoreInputs(
+            pending=self.workspace.pending_score[state.row, :, :, :0],
+            prev_lens_cpu=prev_lens,
+            prev_lens_device=torch.from_numpy(prev_lens).to(self.device),
+            chunk_len=chunk_len,
+            cache_view=cache_view,
+            pending_queries=state.pending_queries,
+            h2o_query_coverage=state.h2o_query_coverage_cpu,
+            is_decode=is_decode,
+        )
+        state.score_store.accumulate_pending(inputs)
+
     @property
     def chunk_scoring_enabled(self) -> bool:
         """Whether the per-layer scorer has to run this step. False only when the
@@ -384,6 +479,8 @@ class KVCompressor:
         chunk_len: int,
         params: ChunkParams,
         cache_view: KVCacheView | None = None,
+        *,
+        is_decode: bool = False,
     ) -> KeepDecision:
         """Run the keep decision for one chunk.
 
@@ -446,6 +543,9 @@ class KVCompressor:
                 prev_lens_device=prev_lens.to(device),
                 chunk_len=chunk_len,
                 cache_view=cache_view,
+                pending_queries=req.pending_queries,
+                h2o_query_coverage=req.h2o_query_coverage_cpu,
+                is_decode=is_decode,
             ),
             geometry,
         )
@@ -695,6 +795,8 @@ class KVCompressor:
             torch.from_numpy(new_locked.astype(np.int64)))
         self.workspace.valid_lengths[row].copy_(
             torch.from_numpy(kept_lengths.astype(np.int64)))
+        if state.h2o_query_coverage_cpu is not None:
+            state.h2o_query_coverage_cpu[...] = kept_lengths
         state.has_committed = True
 
     def attach_scorers(
@@ -799,7 +901,7 @@ class KVCompressor:
         def score_qk(query: torch.Tensor, key: torch.Tensor,
                      value: torch.Tensor | None,
                      _idx=layer_idx, _scorer=scorer, _parent=parent) -> None:
-            if not self.compress_active or not self.chunk_scoring_enabled:
+            if not self.compress_active:
                 return
             offsets = self.pending_req_offsets
             if not offsets:
@@ -809,6 +911,20 @@ class KVCompressor:
             with torch.no_grad():
                 for req, start, end in offsets:
                     if end <= start:
+                        continue
+                    if getattr(_scorer, "captures_queries", False):
+                        cache_lens = (
+                            self.pending_req_cache_lens or {}).get(req)
+                        if cache_lens is None:
+                            raise RuntimeError(
+                                f"H2O query for '{req}' has no cache-slot "
+                                "offsets; the runner must set them before the "
+                                "forward.")
+                        self.receive_query(
+                            req, _idx, query[start:end], cache_lens,
+                            (self.pending_req_is_decode or {}).get(req, False))
+                        continue
+                    if not self.chunk_scoring_enabled:
                         continue
                     value_slice = None if value is None else value[start:end]
                     score = _scorer(

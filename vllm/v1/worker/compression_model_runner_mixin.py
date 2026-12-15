@@ -259,6 +259,11 @@ class CompressionModelRunnerMixin:
         offsets: list[tuple[str, int, int]] = []
         # Global position of each chunk's first scored token.
         pos_offsets: dict[str, int] = {}
+        cache_lens: dict[str, torch.Tensor] = {}
+        is_decode: dict[str, bool] = {}
+        captures_queries = bool(
+            self.compressor.scorers
+            and getattr(self.compressor.scorers[0], "captures_queries", False))
         cursor = 0
         for req_index, req_id in enumerate(req_ids):
             num_tokens = num_scheduled_tokens.get(req_id, 0)
@@ -271,6 +276,20 @@ class CompressionModelRunnerMixin:
                 offsets.append((req_id, start, end))
                 pos_offsets[req_id] = int(
                     self.input_batch.num_computed_tokens_cpu[req_index])
+                if captures_queries:
+                    effective = self.input_batch.effective_seq_lens_cpu
+                    if effective is None:
+                        raise RuntimeError(
+                            "H2O query capture requires effective_seq_lens_cpu "
+                            "to identify the live cache-slot positions.")
+                    num_groups = (
+                        self.compression_executor.num_head_groups_per_layer)
+                    physical_lens = effective[req_index].reshape(
+                        len(self.kv_caches), num_groups)
+                    cache_lens[req_id] = torch.from_numpy(
+                        physical_lens[
+                            self.compression_static_layer_ids].copy())
+                is_decode[req_id] = compression_metadata[req_id].is_decode
 
         # First-chunk resets already happened; only add fresh state here.
         for req_id in compression_metadata:
@@ -280,6 +299,8 @@ class CompressionModelRunnerMixin:
         self.compressor.compress_active = True
         self.compressor.pending_req_offsets = offsets
         self.compressor.pending_req_pos_offsets = pos_offsets
+        self.compressor.pending_req_cache_lens = cache_lens
+        self.compressor.pending_req_is_decode = is_decode
 
     def _pre_prepare_compression_reset(
         self,
@@ -439,12 +460,21 @@ class CompressionModelRunnerMixin:
                 num_groups=num_groups,
                 block_size=self.compression_executor.block_size,
             )
+            if req_md.is_decode:
+                self.compressor.accumulate_pending_queries(
+                    req_id,
+                    eff_phys[static_layer_ids],
+                    this_step,
+                    cache_view,
+                    is_decode=True,
+                )
             self.compressor.prepare_keep_decision(
                 req_id=req_id,
                 prev_seq_lens_per_layer=torch.from_numpy(
                     prev_seq_lens_static),
                 chunk_len=chunk_len,
                 cache_view=cache_view,
+                is_decode=req_md.is_decode,
                 params=ChunkParams(
                     keep_ratio=req_md.compression_keep_ratio,
                     budget_tokens=req_md.budget_tokens,
@@ -582,6 +612,48 @@ class CompressionModelRunnerMixin:
         self.pending_sliding_freed_blocks.clear()
         return new_eff_seq_lens, freed_block_ids
 
+    def _accumulate_h2o_pending_queries(
+        self,
+        compression_metadata: dict[str, "CompressionRequestMetadata"],
+        scheduler_output: "SchedulerOutput",
+    ) -> None:
+        """Apply non-boundary H2O queries to all currently live KV."""
+        assert self.compressor is not None
+        assert self.compression_executor is not None
+        block_table = self.input_batch.block_table.block_tables[0]
+        effective = self.input_batch.effective_seq_lens_cpu
+        if effective is None:
+            raise RuntimeError(
+                "H2O query accumulation requires effective_seq_lens_cpu.")
+        num_groups = self.compression_executor.num_head_groups_per_layer
+        scorer = self.compressor.scorers[0]
+        if not getattr(scorer, "captures_queries", False):
+            return
+        full_prefill = getattr(scorer, "observation_window", 32) == 0
+        for req_id, req_md in compression_metadata.items():
+            if req_md.run_compression or req_md.is_decode:
+                continue
+            if not full_prefill:
+                continue
+            row_idx = self.input_batch.req_id_to_index[req_id]
+            eff_phys = effective[row_idx].reshape(
+                self.compression_executor.num_layers, num_groups)
+            cache_view = KVCacheView(
+                layer_kv_caches=self.kv_caches,
+                block_table_gpu=block_table.block_table.gpu,
+                row_idx=row_idx,
+                compressed_layer_ids=self.compression_static_layer_ids,
+                num_groups=num_groups,
+                block_size=self.compression_executor.block_size,
+            )
+            self.compressor.accumulate_pending_queries(
+                req_id,
+                eff_phys[self.compression_static_layer_ids],
+                int(scheduler_output.num_scheduled_tokens[req_id]),
+                cache_view,
+                is_decode=req_md.is_decode,
+            )
+
     def _end_compression_step(self) -> None:
         """Clear the compress-active flag."""
         if self.compressor is None:
@@ -589,6 +661,8 @@ class CompressionModelRunnerMixin:
         self.compressor.compress_active = False
         self.compressor.pending_req_offsets = None
         self.compressor.pending_req_pos_offsets = None
+        self.compressor.pending_req_cache_lens = None
+        self.compressor.pending_req_is_decode = None
 
     @contextmanager
     def _compression_step(self, scheduler_output, compression_metadata):

@@ -586,6 +586,8 @@ class EngineArgs:
     compression_n_sink_tokens: int = CacheConfig.compression_n_sink_tokens
     compression_floor_min: int = CacheConfig.compression_floor_min
     compression_chunk_size: int = CacheConfig.compression_chunk_size
+    compression_h2o_eviction_interval: int = (
+        CacheConfig.compression_h2o_eviction_interval)
     compression_gate_path: str = CacheConfig.compression_gate_path
     compression_budget_scope: str = CacheConfig.compression_budget_scope
     compression_scorer: str = CacheConfig.compression_scorer
@@ -1038,6 +1040,10 @@ class EngineArgs:
         cache_group.add_argument(
             "--compression-chunk-size",
             **cache_kwargs["compression_chunk_size"],
+        )
+        cache_group.add_argument(
+            "--compression-h2o-eviction-interval",
+            **cache_kwargs["compression_h2o_eviction_interval"],
         )
         cache_group.add_argument(
             "--compression-gate-path", **cache_kwargs["compression_gate_path"]
@@ -1581,6 +1587,8 @@ class EngineArgs:
             compression_n_sink_tokens=self.compression_n_sink_tokens,
             compression_floor_min=self.compression_floor_min,
             compression_chunk_size=self.compression_chunk_size,
+            compression_h2o_eviction_interval=(
+                self.compression_h2o_eviction_interval),
             compression_gate_path=self.compression_gate_path,
             compression_budget_scope=self.compression_budget_scope,
             compression_scorer=self.compression_scorer,
